@@ -200,7 +200,16 @@ describe('the email address', () => {
     seed([formRow(600, { id: 'existing-1', email: 'partner@example.com' })])
 
     const res = await post({ name: 'Mixed Case', email: 'PARTNER@EXAMPLE.COM' })
-    expect(await res.json()).toEqual({ success: true, deduped: true, id: 'existing-1' })
+    // The name differs from the stored one, so the repeat is recorded as a
+    // conflict rather than written over it. Kept as an exact match so the
+    // response shape stays pinned.
+    expect(await res.json()).toEqual({
+      success: true,
+      deduped: true,
+      id: 'existing-1',
+      filled: [],
+      conflicts: 1,
+    })
     expect(inserted()).toHaveLength(0)
   })
 
@@ -310,5 +319,93 @@ describe('what gets written', () => {
     const withCompanyOnly = await post({ name: 'Co Contact', email: 'bad@@address' })
     expect(withCompanyOnly.status).toBe(200)
     expect(inserted()[0].name).toBe('Co Contact')
+  })
+})
+
+describe('a repeat sign-up from an address we already hold', () => {
+  /**
+   * The 2026-12-13 case. One person submitted twice 92 minutes apart: the
+   * first attempt left the narrative blank, the second filled it in. A
+   * de-dupe that only returns early keeps the thin row and throws the good
+   * answer away, so this is the test that the information survives.
+   */
+  it('fills a field the first submission left blank', async () => {
+    seed([
+      formRow(600, {
+        id: 'existing-1',
+        email: 'vj@example.com',
+        name: 'Vernon Johnson',
+        partner_type: 'Amazon agency / account manager',
+        refer_method: null,
+      }),
+    ])
+
+    const res = await post({
+      name: 'Vernon Johnson',
+      email: 'vj@example.com',
+      partnertype: 'Amazon agency / account manager',
+      howwillyourefer: 'I run online stores and a referral business',
+    })
+
+    const body = await res.json()
+    expect(body.deduped).toBe(true)
+    expect(body.filled).toContain('refer_method')
+    expect(inserted()).toHaveLength(0)
+    expect(h.db.tables.referral_partners[0].refer_method).toBe(
+      'I run online stores and a referral business',
+    )
+  })
+
+  it('does not overwrite a stored value — it records the difference in notes', async () => {
+    // Overwriting would be the mirror of the old bug: last write wins loses
+    // the first answer instead of the second. Neither is ours to decide.
+    seed([
+      formRow(600, {
+        id: 'existing-1',
+        email: 'vj@example.com',
+        name: 'Vernon Johnson',
+        phone: '+1 267-368-4299',
+        partner_type: 'Amazon agency / account manager',
+      }),
+    ])
+
+    await post({
+      name: 'Vernon Johnson',
+      email: 'vj@example.com',
+      phone: '+1 267-773-0680',
+      partnertype: 'Other',
+    })
+
+    const row = h.db.tables.referral_partners[0]
+    expect(row.phone).toBe('+1 267-368-4299')
+    expect(row.partner_type).toBe('Amazon agency / account manager')
+    expect(String(row.notes)).toContain('+1 267-773-0680')
+    expect(String(row.notes)).toContain('Other')
+  })
+
+  it('leaves an already-approved partner approved', async () => {
+    // Filling in a public form must never be able to walk a partner's state
+    // backwards. This one guards money, not tidiness.
+    seed([formRow(600, { id: 'existing-1', email: 'vj@example.com', status: 'approved' })])
+    await post({ name: 'A Different Name', email: 'vj@example.com' })
+    expect(h.db.tables.referral_partners[0].status).toBe('approved')
+  })
+
+  it('writes nothing at all when the repeat adds nothing', async () => {
+    seed([
+      formRow(600, { id: 'existing-1', email: 'vj@example.com', name: 'Vernon Johnson' }),
+    ])
+    const res = await post({ name: 'Vernon Johnson', email: 'vj@example.com' })
+    expect(h.db.calls.filter((c) => c.verb === 'update')).toHaveLength(0)
+    expect((await res.json()).filled).toEqual([])
+  })
+
+  it('still answers with the existing id and inserts no second row', async () => {
+    // The original contract, kept. If this one goes red the de-dupe itself
+    // broke, whatever the enrichment does.
+    seed([formRow(600, { id: 'existing-1', email: 'vj@example.com' })])
+    const res = await post({ name: 'Anybody', email: 'VJ@Example.com' })
+    expect(await res.json()).toMatchObject({ success: true, deduped: true, id: 'existing-1' })
+    expect(inserted()).toHaveLength(0)
   })
 })

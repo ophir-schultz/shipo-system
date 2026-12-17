@@ -217,15 +217,91 @@ export async function POST(req: Request) {
     )
   }
 
-  // de-dupe by email when present
+  // --- a repeat sign-up from an address we already hold ---
+  //
+  // Returning early here used to be the whole of it, which made the
+  // de-dupe FIRST WRITE WINS. Someone who submitted, saw they had left a
+  // field blank or picked the wrong partner type, and filled the form in
+  // again properly had that second, better answer thrown away in silence
+  // while the thin first row stayed. Seen on 2026-12-13: one person
+  // submitted twice 92 minutes apart and the copy that was discarded was
+  // the good one.
+  //
+  // So refuse the duplicate ROW, never the information. Gaps in the
+  // stored row are filled from the new submission; a value that
+  // CONTRADICTS what is stored is not overwritten, it is appended to
+  // `notes` for a human to settle. `status`, `email`, `source` and the
+  // commission fields are never touched — a partner who has already been
+  // approved must not be walked back to pending by filling in a form.
   if (email) {
     const { data: existing } = await supabaseAdmin
       .from('referral_partners')
-      .select('id')
+      .select('id, name, company, phone, partner_type, refer_method, notes')
       .eq('email', email)
       .limit(1)
+
     if (existing && existing.length > 0) {
-      return NextResponse.json({ success: true, deduped: true, id: existing[0].id })
+      const row = existing[0] as Record<string, unknown>
+      const incoming: Array<[string, string | null]> = [
+        ['name', name],
+        ['company', company],
+        ['phone', phone],
+        ['partner_type', partner_type],
+        ['refer_method', refer_method],
+      ]
+
+      const patch: Record<string, unknown> = {}
+      const filled: string[] = []
+      const conflicting: string[] = []
+
+      for (const [field, value] of incoming) {
+        if (value === null) continue
+        const stored = row[field]
+        const storedText = typeof stored === 'string' ? stored.trim() : ''
+        if (storedText === '') {
+          patch[field] = value
+          filled.push(field)
+        } else if (storedText !== value) {
+          conflicting.push(`${field}: ${value}`)
+        }
+      }
+
+      if (conflicting.length > 0) {
+        const stamp = new Date().toISOString().slice(0, 10)
+        const note =
+          `[${stamp}] repeat sign-up from this address gave different details — ` +
+          conflicting.join('; ')
+        const prior = typeof row.notes === 'string' ? row.notes.trim() : ''
+        patch.notes = prior === '' ? note : `${prior}\n${note}`
+      }
+
+      let recorded = false
+      if (Object.keys(patch).length > 0) {
+        patch.updated_at = new Date().toISOString()
+        const { error: patchErr } = await supabaseAdmin
+          .from('referral_partners')
+          .update(patch)
+          .eq('id', row.id)
+        // A failed enrichment must not turn a de-duped sign-up into an
+        // error shown to the partner: the row they care about already
+        // exists. Log it, and do not claim in the response that anything
+        // was written.
+        if (patchErr) {
+          console.error('[referrals/intake] enrich on de-dupe failed:', patchErr.message)
+        } else {
+          recorded = true
+        }
+      }
+
+      return NextResponse.json({
+        success: true,
+        deduped: true,
+        id: row.id,
+        // Field NAMES only. The values came from an unauthenticated form
+        // and are not echoed back to whoever posted them.
+        filled: recorded ? filled : [],
+        conflicts: recorded ? conflicting.length : 0,
+      })
     }
   }
 
